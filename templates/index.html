@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Per-Antenna Scan – 30s tiles</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  :root{
+    --bg:#0f2445; --panel:#122a52; --text:#eaf2ff;
+    --accent:#58a6ff; --ok:#17c964; --fail:#ff4d4f; --muted:#9db3d8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:Arial,Helvetica,sans-serif}
+  .wrap{max-width:1100px;margin:36px auto;padding:0 16px}
+  h1{margin:0 0 6px;text-align:center;font-size:2.1rem}
+  p.help{text-align:center;opacity:.9;margin:0 0 18px}
+
+  .session{
+    background:var(--panel);
+    border-radius:12px;
+    padding:16px;
+    box-shadow:0 8px 24px rgba(0,0,0,.25);
+    margin-bottom:16px;
+  }
+  .session h2{margin:0 0 12px;font-size:1.15rem}
+  .session-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .session label{font-size:.95rem;color:var(--muted)}
+  .session input[type="text"]{
+    width:180px;background:#0c1e3a;color:var(--text);border:1px solid #2a3f6a;
+    border-radius:8px;padding:8px 10px;font-size:1rem;
+  }
+  .session-status{margin-top:10px;color:#ffdca8;font-weight:700}
+
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+  .card{background:var(--panel);border-radius:12px;padding:16px;box-shadow:0 8px 24px rgba(0,0,0,.25)}
+  .hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+  .hdr .ttl{font-weight:800;font-size:1.05rem}
+  .timer{font-weight:800;font-size:1.4rem; letter-spacing:.5px}
+
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+  label{font-size:.95rem;color:var(--muted)}
+  input[type="number"]{
+    width:120px;background:#0c1e3a;color:var(--text);border:1px solid #2a3f6a;
+    border-radius:8px;padding:8px 10px;font-size:1rem;
+  }
+  button{
+    background:#1f6feb;border:none;color:#fff;padding:10px 14px;border-radius:8px;
+    font-size:1rem;cursor:pointer
+  }
+  button:disabled{opacity:.55;cursor:not-allowed}
+
+  .kvs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+  .kv{background:#0c1e3a;border:1px solid #243b6b;border-radius:8px;padding:10px}
+  .kv .k{font-size:.85rem;color:var(--muted)}
+  .kv .v{font-size:1.15rem;font-weight:800;margin-top:2px}
+
+  .lamp{display:inline-flex;align-items:center;gap:8px;font-weight:800}
+  .lamp.ok{color:var(--ok)} .lamp.fail{color:var(--fail)}
+  .foot{margin-top:10px;color:var(--muted);font-size:.9rem}
+  .advice{margin-top:6px;color:#ffdca8}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Per-Antenna Connectivity – 30-second scans</h1>
+  <p class="help">Threshold is <b>reads per second</b>. Each card has its own timer. You can adjust the threshold before starting.</p>
+
+  <div class="session">
+    <h2>Save Influx Data</h2>
+    <div class="session-row">
+      <label for="storeNumber">Store Number:</label>
+      <input id="storeNumber" type="text" placeholder="e.g. 1234" />
+      <label for="laneNumber">Lane Number:</label>
+      <input id="laneNumber" type="text" placeholder="e.g. 07" />
+      <button id="startSessionBtn">Start Session</button>
+      <button id="stopSessionBtn">Stop + Save CSV</button>
+    </div>
+    <div class="session-status" id="sessionStatus"></div>
+  </div>
+
+  <div class="grid" id="cards"></div>
+</div>
+
+<script>
+const ANTENNAS = {{ expected_ants|tojson }};
+const DEFAULT_SECS = {{ per_ant_seconds|int }};      // 30 by default
+const DEFAULTS = {{ thresholds|tojson }};             // per-antenna r/s thresholds
+const NEAR_FRAC = 0.15;                               // “near” = within 15% below threshold
+
+function defThr(a){
+  // tolerate string/int keys
+  return (DEFAULTS[String(a)] ?? DEFAULTS[a] ?? 50.0);
+}
+
+function fmtTime(s){
+  const m = String(Math.floor(s/60)).padStart(2,'0');
+  const r = String(s%60).padStart(2,'0');
+  return `${m}:${r}`;
+}
+
+const cards = document.getElementById('cards');
+cards.innerHTML = ANTENNAS.map(a => {
+  const thr = defThr(a);
+  return `
+    <div class="card" id="card-${a}">
+      <div class="hdr">
+        <div class="ttl">Antenna ${a}</div>
+        <div class="timer" id="t-${a}">${fmtTime(DEFAULT_SECS)}</div>
+      </div>
+
+      <div class="row">
+        <label for="thr-${a}">Threshold (r/s):</label>
+        <input id="thr-${a}" type="number" min="0" step="0.01" value="${thr}" />
+        <button id="btn-${a}" onclick="startTile(${a})">▶ Start 30s</button>
+      </div>
+
+      <div class="kvs">
+        <div class="kv"><div class="k">Reads</div>      <div class="v" id="reads-${a}">0</div></div>
+        <div class="kv"><div class="k">Rate (r/s)</div> <div class="v" id="rate-${a}">0.00</div></div>
+        <div class="kv"><div class="k">Threshold</div>  <div class="v" id="thrshow-${a}">${thr.toFixed(2)}</div></div>
+        <div class="kv"><div class="k">Result</div>     <div class="v"><span id="lamp-${a}" class="lamp fail">—</span></div></div>
+      </div>
+
+      <div class="advice" id="advice-${a}"></div>
+      <div class="foot">Window: <span id="wstart-${a}">–</span> → <span id="wend-${a}">–</span></div>
+    </div>
+  `;
+}).join('');
+
+// Per-card countdowns
+const timers = {}; // { ant: intervalId }
+
+function setTimer(ant, s){
+  document.getElementById(`t-${ant}`).textContent = fmtTime(s);
+}
+function setLamp(ant, ok, text){
+  const el = document.getElementById(`lamp-${ant}`);
+  el.className = `lamp ${ok ? 'ok' : 'fail'}`;
+  el.textContent = text;
+}
+function setAdvice(ant, text){
+  document.getElementById(`advice-${ant}`).textContent = text || '';
+}
+
+function startTile(ant){
+  const btn = document.getElementById(`btn-${ant}`);
+  let thr = parseFloat(document.getElementById(`thr-${ant}`).value || "0");
+  if (isNaN(thr) || thr < 0) thr = 0;
+
+  // reflect current threshold
+  document.getElementById(`thrshow-${ant}`).textContent = thr.toFixed(2);
+
+  // reset UI
+  let remaining = DEFAULT_SECS;
+  setTimer(ant, remaining);
+  document.getElementById(`reads-${ant}`).textContent = '0';
+  document.getElementById(`rate-${ant}`).textContent  = '0.00';
+  setLamp(ant, false, '…');
+  setAdvice(ant, '');
+  document.getElementById(`wstart-${ant}`).textContent = '–';
+  document.getElementById(`wend-${ant}`).textContent   = '–';
+
+  btn.disabled = true;
+
+  // Clear any previous timer for this tile
+  if (timers[ant]) clearInterval(timers[ant]);
+
+  timers[ant] = setInterval(() => {
+    remaining -= 1;
+    setTimer(ant, Math.max(remaining, 0));
+    if (remaining <= 0){
+      clearInterval(timers[ant]);
+
+      fetch('/scan_antenna', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ antenna: ant, seconds: DEFAULT_SECS })
+      })
+      .then(r => r.json())
+      .then(data => {
+        if(!data.ok) throw new Error(data.msg || 'Server error');
+
+        // update numbers
+        document.getElementById(`reads-${ant}`).textContent = data.count.toLocaleString();
+        document.getElementById(`rate-${ant}`).textContent  = (Math.round(data.rate*100)/100).toFixed(2);
+        document.getElementById(`wstart-${ant}`).textContent = data.window_start || '—';
+        document.getElementById(`wend-${ant}`).textContent   = data.window_end   || '—';
+
+        // PASS/FAIL on rate vs threshold
+        const rate = +data.rate;
+        const pass = rate >= thr;
+        if (pass){
+          setLamp(ant, true, 'PASS ✅');
+          setAdvice(ant, '');
+        }else{
+          setLamp(ant, false, 'FAIL ❌');
+          if (rate === 0){
+            setAdvice(ant, 'No reads — check if the antenna is connected to the correct port and powered.');
+          }else if (thr > 0 && (thr - rate) / Math.max(thr, 1e-9) <= NEAR_FRAC){
+            setAdvice(ant, 'Read-rate is just below the threshold — tighten the antenna cable / check connectors & orientation.');
+          }else{
+            setAdvice(ant, 'Rate below threshold — check cable tightness, placement, and reader power.');
+          }
+        }
+      })
+      .catch(err => {
+        setLamp(ant, false, 'Error');
+        setAdvice(ant, 'Request failed: ' + err.message);
+      })
+      .finally(() => { btn.disabled = false; });
+    }
+  }, 1000);
+}
+
+const sessionStatus = document.getElementById('sessionStatus');
+
+document.getElementById('startSessionBtn').addEventListener('click', async () => {
+  const storeNumber = document.getElementById('storeNumber').value.trim();
+  const laneNumber = document.getElementById('laneNumber').value.trim();
+
+  if (!storeNumber || !laneNumber) {
+    sessionStatus.textContent = 'Store Number and Lane Number are required.';
+    return;
+  }
+
+  sessionStatus.textContent = 'Starting session...';
+  try {
+    const res = await fetch('/data_session/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ store_number: storeNumber, lane_number: laneNumber })
+    });
+    const data = await res.json();
+    sessionStatus.textContent = data.success ? data.message : `Error: ${data.message}`;
+  } catch (e) {
+    sessionStatus.textContent = `Request failed: ${e}`;
+  }
+});
+
+document.getElementById('stopSessionBtn').addEventListener('click', async () => {
+  sessionStatus.textContent = 'Stopping session and saving CSV...';
+  try {
+    const res = await fetch('/data_session/stop', { method: 'POST' });
+    const data = await res.json();
+    sessionStatus.textContent = data.success ? data.message : `Error: ${data.message}`;
+  } catch (e) {
+    sessionStatus.textContent = `Request failed: ${e}`;
+  }
+});
+</script>
+</body>
+</html>
